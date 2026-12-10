@@ -1,4 +1,4 @@
-name: Build llama.cpp (Linux & Windows CUDA 13.2)
+name: Build llama.cpp (Linux & Windows CUDA 13)
 
 on:
   workflow_dispatch:
@@ -13,12 +13,11 @@ on:
       - master
 
 env:
-  CUDA_VERSION: "13.2.0"
   CUDA_ARCHS: ${{ github.event.inputs.cuda_architectures || '75-virtual;80-virtual;86-real;89-real;90-virtual;120a-virtual' }}
 
 jobs:
   build-linux-cuda:
-    name: Linux x64 (CUDA 13.2)
+    name: Linux x64 (CUDA 13)
     runs-on: ubuntu-latest
 
     steps:
@@ -27,26 +26,39 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install build tools
+      - name: Install CUDA 13 (with nvml-dev) & build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build ccache
+          sudo apt-get install -y --no-install-recommends wget gnupg cmake ninja-build ccache
 
-      - name: Install CUDA 13.2.0 (with nvml_dev & nvvm)
-        uses: Jimver/cuda-toolkit@v0.2.21
-        with:
-          cuda: ${{ env.CUDA_VERSION }}
-          method: network
-          sub-packages: '["nvcc", "nvvm", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvml_dev"]'
+          . /etc/os-release
+          UBUNTU_VER="${VERSION_ID//./}"
+          wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${UBUNTU_VER}/x86_64/cuda-keyring_1.1-1_all.deb"
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+
+          if apt-cache show cuda-nvcc-13-2 >/dev/null 2>&1; then
+            CUDA_PKG="13-2"
+            CUDA_VER="13.2"
+          else
+            CUDA_PKG="13-4"
+            CUDA_VER="13.4"
+          fi
+
+          sudo apt-get install -y --no-install-recommends \
+            "cuda-nvcc-${CUDA_PKG}" \
+            "cuda-cudart-dev-${CUDA_PKG}" \
+            "libcublas-dev-${CUDA_PKG}" \
+            "libcurand-dev-${CUDA_PKG}" \
+            "cuda-nvml-dev-${CUDA_PKG}"
+
+          echo "CUDA_DIR=/usr/local/cuda-${CUDA_VER}" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-${CUDA_VER}/bin" >> "$GITHUB_PATH"
 
       - name: Verify nvcc and nvml.h
         run: |
-          CUDA_DIR="/usr/local/cuda-13.2"
-          if [ ! -f "$CUDA_DIR/include/nvml.h" ] && [ ! -f "$CUDA_DIR/targets/x86_64-linux/include/nvml.h" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends cuda-nvml-dev-13-2
-          fi
-          "$CUDA_DIR/bin/nvcc" --version
+          test -f "${CUDA_DIR}/include/nvml.h" || test -f "${CUDA_DIR}/targets/x86_64-linux/include/nvml.h"
+          "${CUDA_DIR}/bin/nvcc" --version
 
       - name: Configure CMake
         run: |
@@ -61,7 +73,7 @@ jobs:
             -DGGML_BACKEND_DL=ON \
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DGGML_CUDA=ON \
-            -DCMAKE_CUDA_COMPILER="/usr/local/cuda-13.2/bin/nvcc" \
+            -DCMAKE_CUDA_COMPILER="${CUDA_DIR}/bin/nvcc" \
             -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
             -DLLAMA_CURL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
@@ -74,17 +86,17 @@ jobs:
         run: |
           mkdir -p dist
           cp -L build/bin/* dist/
-          tar -czvf llama-linux-x64-cuda13.2.tar.gz -C dist .
+          tar -czvf llama-linux-x64-cuda13.tar.gz -C dist .
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-linux-x64-cuda13.2
-          path: llama-linux-x64-cuda13.2.tar.gz
+          name: llama-linux-x64-cuda13
+          path: llama-linux-x64-cuda13.tar.gz
           if-no-files-found: error
 
   build-windows-cuda:
-    name: Windows x64 (CUDA 13.2)
+    name: Windows x64 (CUDA 13)
     runs-on: windows-latest
     defaults:
       run:
@@ -101,16 +113,19 @@ jobs:
         with:
           arch: x64
 
-      - name: Install CUDA 13.2.0 (with nvvm & nvml_dev)
+      - name: Install CUDA Toolkit (with nvvm & nvml_dev)
         uses: Jimver/cuda-toolkit@v0.2.21
         with:
-          cuda: ${{ env.CUDA_VERSION }}
           method: network
           sub-packages: '["nvcc", "nvvm", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvml_dev"]'
 
-      - name: Fix CUDA 13.2 nvvm path and verify compiler
+      - name: Fix CUDA 13 nvvm layout and verify compiler
         run: |
-          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
+          $cudaDir = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.*" |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $cudaDir) { throw "CUDA 13 installation not found" }
+
+          $cudaRoot = $cudaDir.FullName
           $nvvmBin  = Join-Path $cudaRoot "nvvm\bin"
           $nvvmX64  = Join-Path $nvvmBin "x64"
 
@@ -126,15 +141,14 @@ jobs:
 
           if (-not (Test-Path $nvcc)) { throw "nvcc.exe not found under $cudaRoot" }
           if (-not (Test-Path "$nvvmBin\cicc.exe")) { throw "cicc.exe not found under $nvvmBin" }
+
+          "CUDA_ROOT=$cudaRoot" >> $env:GITHUB_ENV
+          "NVCC_PATH=$($nvcc -replace '\\', '/')" >> $env:GITHUB_ENV
           & $nvcc --version
 
       - name: Configure CMake
         run: |
           $srcDir = if (Test-Path "llama.cpp\CMakeLists.txt") { "llama.cpp" } else { "." }
-          $nvcc   = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin/nvcc.exe"
-          if (Test-Path "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin/x64/nvcc.exe") {
-            $nvcc = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin/x64/nvcc.exe"
-          }
 
           cmake -S $srcDir -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
@@ -142,7 +156,7 @@ jobs:
             -DGGML_BACKEND_DL=ON `
             -DGGML_CPU_ALL_VARIANTS=ON `
             -DGGML_CUDA=ON `
-            -DCMAKE_CUDA_COMPILER="$nvcc" `
+            -DCMAKE_CUDA_COMPILER="$env:NVCC_PATH" `
             -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCHS" `
             -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" `
             -DLLAMA_CURL=OFF `
@@ -152,13 +166,12 @@ jobs:
       - name: Build
         run: cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
 
-      - name: Package Windows binaries and CUDA 13 runtime DLLs
+      - name: Package Windows binaries and CUDA runtime DLLs
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "build\bin\*" -Destination "dist\" -Recurse -Force
 
-          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
-          $binDirs  = @("$cudaRoot\bin\x64", "$cudaRoot\bin")
+          $binDirs     = @("$env:CUDA_ROOT\bin\x64", "$env:CUDA_ROOT\bin")
           $dllPatterns = @("cudart64_13*.dll", "cublas64_13*.dll", "cublasLt64_13*.dll", "curand64_10*.dll")
 
           foreach ($dir in $binDirs) {
@@ -170,11 +183,11 @@ jobs:
             }
           }
 
-          Compress-Archive -Path "dist\*" -DestinationPath "llama-win-x64-cuda13.2.zip" -Force
+          Compress-Archive -Path "dist\*" -DestinationPath "llama-win-x64-cuda13.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-win-x64-cuda13.2
-          path: llama-win-x64-cuda13.2.zip
+          name: llama-win-x64-cuda13
+          path: llama-win-x64-cuda13.zip
           if-no-files-found: error
