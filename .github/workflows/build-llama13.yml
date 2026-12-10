@@ -60,8 +60,7 @@ jobs:
             "crt_13.4",
             "cudart_13.4",
             "cublas_13.4",
-            "cublas_dev_13.4",
-            "cccl_13.4"
+            "cublas_dev_13.4"
           ) -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
             throw "CUDA 13.4 installer failed with exit code $($proc.ExitCode)"
