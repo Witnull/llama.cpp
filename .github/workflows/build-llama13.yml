@@ -72,7 +72,8 @@ jobs:
             "${ARCH_ARGS[@]}" \
             -DLLAMA_CURL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_EXAMPLES=ON
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF
 
       - name: Build
         run: cmake --build build --config Release -j "$(nproc)"
@@ -80,7 +81,7 @@ jobs:
       - name: Package Linux binaries
         run: |
           mkdir -p dist
-          cp -L build/bin/* dist/
+          cp -rL build/bin/* dist/
           tar -czvf llama-linux-x64-cuda13.4.3.tar.gz -C dist .
 
       - name: Upload Linux artifact
@@ -132,18 +133,29 @@ jobs:
 
           $components = @(
             "cuda_nvcc",
-            "cuda_nvvm",
+            "cuda_crt",
             "cuda_cudart",
             "cuda_cccl",
             "libcublas",
             "libcurand",
-            "cuda_nvml_dev"
+            "cuda_nvml_dev",
+            "cuda_nvvm"
           )
 
           foreach ($comp in $components) {
-            $relPath = $manifest.$comp.'windows-x86_64'.relative_path
-            if (-not $relPath) { throw "Component $comp (windows-x86_64) missing from manifest $resolved" }
+            $prop = $manifest.PSObject.Properties[$comp]
+            $relPath = if ($prop -and $prop.Value.'windows-x86_64') {
+              $prop.Value.'windows-x86_64'.relative_path
+            } else {
+              $null
+            }
 
+            if (-not $relPath) {
+              Write-Host "Skipping $comp (bundled or absent in windows-x86_64 manifest $resolved)"
+              continue
+            }
+
+            Write-Host "Downloading $comp -> $relPath"
             $zipFile = Join-Path $tmpDir "$comp.zip"
             $extDir  = Join-Path $tmpDir $comp
             New-Item -ItemType Directory -Force -Path $extDir | Out-Null
@@ -152,14 +164,29 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to download $baseUrl/$relPath" }
 
             tar.exe -xf $zipFile -C $extDir
-            $inner = Get-ChildItem -Path $extDir -Directory | Select-Object -First 1
-            Copy-Item -Path "$($inner.FullName)\*" -Destination $cudaRoot -Recurse -Force
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $zipFile" }
+
+            $topDirs  = @(Get-ChildItem -Path $extDir -Directory)
+            $topFiles = @(Get-ChildItem -Path $extDir -File)
+            if ($topDirs.Count -eq 1 -and $topFiles.Count -eq 0) {
+              Copy-Item -Path "$($topDirs[0].FullName)\*" -Destination $cudaRoot -Recurse -Force
+            } else {
+              Copy-Item -Path "$extDir\*" -Destination $cudaRoot -Recurse -Force
+            }
           }
 
-          # Normalize nvvm/bin/cicc.exe if placed inside nvvm/bin/x64
+          # Mirror cicc.exe into both nvvm\bin and nvvm\bin\x64 so nvcc.profile resolves either way
           $nvvmBin = Join-Path $cudaRoot "nvvm\bin"
-          if (-not (Test-Path "$nvvmBin\cicc.exe") -and (Test-Path "$nvvmBin\x64\cicc.exe")) {
-            Copy-Item "$nvvmBin\x64\*" -Destination $nvvmBin -Force
+          $nvvmX64 = Join-Path $nvvmBin "x64"
+          $ciccFound = Get-ChildItem -Path $cudaRoot -Recurse -Filter "cicc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ciccFound) { throw "cicc.exe not found anywhere under $cudaRoot" }
+
+          New-Item -ItemType Directory -Force -Path $nvvmBin, $nvvmX64 | Out-Null
+          if ($ciccFound.DirectoryName -ne $nvvmBin) {
+            Copy-Item "$($ciccFound.DirectoryName)\*" -Destination $nvvmBin -Force
+          }
+          if ($ciccFound.DirectoryName -ne $nvvmX64) {
+            Copy-Item "$($ciccFound.DirectoryName)\*" -Destination $nvvmX64 -Force
           }
 
           $nvcc = if (Test-Path "$cudaRoot\bin\x64\nvcc.exe") {
@@ -168,8 +195,27 @@ jobs:
             "$cudaRoot\bin\nvcc.exe"
           }
 
-          if (-not (Test-Path $nvcc)) { throw "nvcc.exe not found under $cudaRoot" }
-          if (-not (Test-Path "$nvvmBin\cicc.exe")) { throw "cicc.exe not found under $nvvmBin" }
+          # Verify required compiler binaries, CRT headers, and library headers
+          $requiredFiles = @(
+            $nvcc,
+            "$nvvmBin\cicc.exe",
+            "$cudaRoot\include\cuda_runtime.h",
+            "$cudaRoot\include\crt\host_defines.h",
+            "$cudaRoot\include\cublas_v2.h",
+            "$cudaRoot\include\curand.h",
+            "$cudaRoot\include\nvml.h"
+          )
+          foreach ($f in $requiredFiles) {
+            if (-not (Test-Path $f)) { throw "Required CUDA file missing after extraction: $f" }
+          }
+
+          # Smoke-test device compilation before invoking CMake
+          $env:PATH = "$cudaRoot\bin\x64;$cudaRoot\bin;$env:PATH"
+          $testCu   = Join-Path $tmpDir "smoke.cu"
+          $testObj  = Join-Path $tmpDir "smoke.obj"
+          '__global__ void k() {}' | Set-Content -Path $testCu -Encoding Ascii
+          & $nvcc -c $testCu -o $testObj -allow-unsupported-compiler
+          if ($LASTEXITCODE -ne 0) { throw "nvcc smoke compilation failed with exit code $LASTEXITCODE" }
 
           "CUDA_PATH=$cudaRoot" >> $env:GITHUB_ENV
           "CUDA_ROOT=$($cudaRoot -replace '\\', '/')" >> $env:GITHUB_ENV
@@ -199,7 +245,8 @@ jobs:
             @archArgs `
             -DLLAMA_CURL=OFF `
             -DLLAMA_BUILD_TESTS=OFF `
-            -DLLAMA_BUILD_EXAMPLES=ON
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DLLAMA_BUILD_EXAMPLES=OFF
 
       - name: Build
         run: cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
@@ -210,14 +257,21 @@ jobs:
           Copy-Item "build\bin\*" -Destination "dist\" -Recurse -Force
 
           $binDirs     = @("C:\cuda\bin\x64", "C:\cuda\bin")
-          $dllPatterns = @("cudart64_13*.dll", "cublas64_13*.dll", "cublasLt64_13*.dll", "curand64_10*.dll")
+          $dllPrefixes = @("cudart64_", "cublas64_", "cublasLt64_", "curand64_")
 
-          foreach ($dir in $binDirs) {
-            if (Test-Path $dir) {
-              foreach ($pattern in $dllPatterns) {
-                Get-ChildItem -Path $dir -Filter $pattern -ErrorAction SilentlyContinue |
-                  Copy-Item -Destination "dist\" -Force
+          foreach ($prefix in $dllPrefixes) {
+            $copied = $false
+            foreach ($dir in $binDirs) {
+              if (Test-Path $dir) {
+                $matches = @(Get-ChildItem -Path $dir -Filter "${prefix}*.dll" -ErrorAction SilentlyContinue)
+                if ($matches.Count -gt 0) {
+                  $matches | Copy-Item -Destination "dist\" -Force
+                  $copied = $true
+                }
               }
+            }
+            if (-not $copied) {
+              throw "Required CUDA runtime DLL matching ${prefix}*.dll was not found under C:\cuda\bin"
             }
           }
 
