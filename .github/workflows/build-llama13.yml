@@ -48,10 +48,36 @@ jobs:
           arch: x64
 
       - name: Install CUDA 13.4
-        uses: ./llama.cpp/.github/actions/windows-setup-cuda
-        with:
-          cuda_version: "13.4"
-          cuda_arch: "x64"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_13.4.3_windows_x86_64.exe"
+          curl.exe -fL --retry 3 -o $installer "https://developer.download.nvidia.com/compute/cuda/13.4.3/local_installers/cuda_13.4.3_windows_x86_64.exe"
+
+          $proc = Start-Process -FilePath $installer -ArgumentList @(
+            "-s",
+            "nvcc_13.4",
+            "crt_13.4",
+            "cudart_13.4",
+            "cublas_13.4",
+            "cublas_dev_13.4",
+            "cccl_13.4"
+          ) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "CUDA 13.4 installer failed with exit code $($proc.ExitCode)"
+          }
+          Remove-Item $installer -Force
+
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+          if (-not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
+            throw "nvcc.exe not found under $cudaPath\bin"
+          }
+
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          @(
+            (Join-Path $cudaPath "bin")
+            (Join-Path $cudaPath "bin\x64")
+          ) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install Ninja and 7zip
         shell: pwsh
@@ -219,11 +245,20 @@ jobs:
           sudo apt-get install -y build-essential ninja-build ccache libssl-dev p7zip-full
 
       - name: Install CUDA 13.4
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: "13.4.0"
-          method: network
-          subpackages: "cuda-compiler-13-4,cuda-cudart-dev-13-4,libcublas-dev-13-4"
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-compiler-13-4 \
+            cuda-cudart-dev-13-4 \
+            libcublas-dev-13-4
+
+          echo "CUDA_PATH=/usr/local/cuda-13.4" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
 
       - name: Verify build environment
         run: |
