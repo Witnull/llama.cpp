@@ -1,23 +1,23 @@
-name: Build llama.cpp (Linux & Windows CUDA 13.4)
+name: Build llama.cpp (Linux & Windows CUDA 13.4.3)
 
 on:
   workflow_dispatch:
     inputs:
       cuda_architectures:
-        description: "CMake CUDA architectures (semicolon-separated)"
+        description: "Optional CMake CUDA architectures override (leave empty for llama.cpp defaults)"
         required: false
-        default: "75-virtual;80-virtual;86-real;89-real;90-virtual;120a-virtual"
+        default: ""
   push:
     branches:
       - main
       - master
 
 env:
-  CUDA_ARCHS: ${{ github.event.inputs.cuda_architectures || '75-virtual;80-virtual;86-real;89-real;90-virtual;120a-virtual' }}
+  CUDA_VERSION: "13.4.3"
 
 jobs:
   build-linux-cuda:
-    name: Linux x64 (CUDA 13.4)
+    name: Linux x64 (CUDA 13.4.3)
     runs-on: ubuntu-latest
 
     steps:
@@ -26,7 +26,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install CUDA 13.4 (with nvml-dev) & build tools
+      - name: Install CUDA 13.4 (13.4.3 with nvml-dev) & build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends wget gnupg cmake ninja-build ccache
@@ -47,7 +47,7 @@ jobs:
           echo "CUDA_DIR=/usr/local/cuda-13.4" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
 
-      - name: Verify nvcc and nvml.h
+      - name: Verify nvcc (13.4.3) and nvml.h
         run: |
           test -f "${CUDA_DIR}/include/nvml.h" || test -f "${CUDA_DIR}/targets/x86_64-linux/include/nvml.h"
           "${CUDA_DIR}/bin/nvcc" --version
@@ -59,14 +59,20 @@ jobs:
             SRC_DIR="llama.cpp"
           fi
 
+          ARCH_ARGS=()
+          if [ -n "${{ github.event.inputs.cuda_architectures }}" ]; then
+            ARCH_ARGS+=("-DCMAKE_CUDA_ARCHITECTURES=${{ github.event.inputs.cuda_architectures }}")
+          fi
+
           cmake -S "$SRC_DIR" -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON \
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DGGML_CUDA=ON \
+            -DCUDAToolkit_ROOT="${CUDA_DIR}" \
             -DCMAKE_CUDA_COMPILER="${CUDA_DIR}/bin/nvcc" \
-            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            "${ARCH_ARGS[@]}" \
             -DLLAMA_CURL=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=ON
@@ -78,17 +84,17 @@ jobs:
         run: |
           mkdir -p dist
           cp -L build/bin/* dist/
-          tar -czvf llama-linux-x64-cuda13.4.tar.gz -C dist .
+          tar -czvf llama-linux-x64-cuda13.4.3.tar.gz -C dist .
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-linux-x64-cuda13.4
-          path: llama-linux-x64-cuda13.4.tar.gz
+          name: llama-linux-x64-cuda13.4.3
+          path: llama-linux-x64-cuda13.4.3.tar.gz
           if-no-files-found: error
 
   build-windows-cuda:
-    name: Windows x64 (CUDA 13.4)
+    name: Windows x64 (CUDA 13.4.3)
     runs-on: windows-latest
     defaults:
       run:
@@ -105,14 +111,34 @@ jobs:
         with:
           arch: x64
 
-      - name: Install CUDA 13.4.0
-        uses: Jimver/cuda-toolkit@v0.2.21
-        with:
-          cuda: '13.4.0'
-          method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvml_dev"]'
+      - name: Install CUDA 13.4.3 directly from NVIDIA
+        run: |
+          $ver = $env:CUDA_VERSION
+          $installer = Join-Path $env:TEMP "cuda_${ver}_windows_network.exe"
+          $url = "https://developer.download.nvidia.com/compute/cuda/$ver/network_installers/cuda_${ver}_windows_network.exe"
 
-      - name: Fix CUDA 13.4 nvvm path and verify compiler
+          curl.exe -fL --retry 3 -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download CUDA $ver installer from $url" }
+
+          $subPkgs = @(
+            "-s",
+            "nvcc_13.4",
+            "nvvm_13.4",
+            "cudart_13.4",
+            "cublas_13.4",
+            "cublas_dev_13.4",
+            "curand_13.4",
+            "curand_dev_13.4",
+            "nvml_dev_13.4"
+          )
+          $proc = Start-Process -FilePath $installer -ArgumentList $subPkgs -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            Write-Warning "Sub-package install exited with $($proc.ExitCode); retrying full silent toolkit install..."
+            $proc = Start-Process -FilePath $installer -ArgumentList "-s" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "CUDA $ver installer failed with exit code $($proc.ExitCode)" }
+          }
+
+      - name: Normalize CUDA 13.4 nvvm path and verify compiler
         run: |
           $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
           $nvvmBin  = Join-Path $cudaRoot "nvvm\bin"
@@ -134,6 +160,8 @@ jobs:
           if (-not (Test-Path $nvcc)) { throw "nvcc.exe not found under $cudaRoot" }
           if (-not (Test-Path "$nvvmBin\cicc.exe")) { throw "cicc.exe not found under $nvvmBin" }
 
+          "CUDA_PATH=$cudaRoot" >> $env:GITHUB_ENV
+          "CUDA_ROOT=$($cudaRoot -replace '\\', '/')" >> $env:GITHUB_ENV
           "NVCC_PATH=$($nvcc -replace '\\', '/')" >> $env:GITHUB_ENV
           & $nvcc --version
 
@@ -141,15 +169,21 @@ jobs:
         run: |
           $srcDir = if (Test-Path "llama.cpp\CMakeLists.txt") { "llama.cpp" } else { "." }
 
+          $archArgs = @()
+          if ("${{ github.event.inputs.cuda_architectures }}") {
+            $archArgs += "-DCMAKE_CUDA_ARCHITECTURES=${{ github.event.inputs.cuda_architectures }}"
+          }
+
           cmake -S $srcDir -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DGGML_NATIVE=OFF `
             -DGGML_BACKEND_DL=ON `
             -DGGML_CPU_ALL_VARIANTS=ON `
             -DGGML_CUDA=ON `
+            -DCUDAToolkit_ROOT="$env:CUDA_ROOT" `
             -DCMAKE_CUDA_COMPILER="$env:NVCC_PATH" `
-            -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCHS" `
             -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" `
+            @archArgs `
             -DLLAMA_CURL=OFF `
             -DLLAMA_BUILD_TESTS=OFF `
             -DLLAMA_BUILD_EXAMPLES=ON
@@ -175,11 +209,11 @@ jobs:
             }
           }
 
-          Compress-Archive -Path "dist\*" -DestinationPath "llama-win-x64-cuda13.4.zip" -Force
+          Compress-Archive -Path "dist\*" -DestinationPath "llama-win-x64-cuda13.4.3.zip" -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-win-x64-cuda13.4
-          path: llama-win-x64-cuda13.4.zip
+          name: llama-win-x64-cuda13.4.3
+          path: llama-win-x64-cuda13.4.3.zip
           if-no-files-found: error
