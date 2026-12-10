@@ -12,9 +12,6 @@ on:
       - main
       - master
 
-env:
-  CUDA_VERSION: "13.4.3"
-
 jobs:
   build-linux-cuda:
     name: Linux x64 (CUDA 13.4.3)
@@ -47,7 +44,7 @@ jobs:
           echo "CUDA_DIR=/usr/local/cuda-13.4" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
 
-      - name: Verify nvcc (13.4.3) and nvml.h
+      - name: Verify nvcc and nvml.h
         run: |
           test -f "${CUDA_DIR}/include/nvml.h" || test -f "${CUDA_DIR}/targets/x86_64-linux/include/nvml.h"
           "${CUDA_DIR}/bin/nvcc" --version
@@ -111,44 +108,58 @@ jobs:
         with:
           arch: x64
 
-      - name: Install CUDA 13.4.3 directly from NVIDIA
+      - name: Install CUDA 13.4.3 archives from NVIDIA redist
         run: |
-          $ver = $env:CUDA_VERSION
-          $installer = Join-Path $env:TEMP "cuda_${ver}_windows_network.exe"
-          $url = "https://developer.download.nvidia.com/compute/cuda/$ver/network_installers/cuda_${ver}_windows_network.exe"
+          $baseUrl  = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $manifest = $null
+          $resolved = $null
 
-          curl.exe -fL --retry 3 -o $installer $url
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download CUDA $ver installer from $url" }
+          foreach ($ver in @("13.4.3", "13.4.2", "13.4.1", "13.4.0")) {
+            try {
+              $manifest = Invoke-RestMethod -Uri "$baseUrl/redistrib_${ver}.json" -ErrorAction Stop
+              $resolved = $ver
+              break
+            } catch {
+              continue
+            }
+          }
+          if (-not $manifest) { throw "Could not fetch any CUDA 13.4.x redistrib manifest from NVIDIA." }
+          Write-Host "Using NVIDIA redist manifest version: $resolved"
 
-          $subPkgs = @(
-            "-s",
-            "nvcc_13.4",
-            "nvvm_13.4",
-            "cudart_13.4",
-            "cublas_13.4",
-            "cublas_dev_13.4",
-            "curand_13.4",
-            "curand_dev_13.4",
-            "nvml_dev_13.4"
+          $cudaRoot = "C:\cuda"
+          $tmpDir   = Join-Path $env:TEMP "cuda-redist"
+          New-Item -ItemType Directory -Force -Path $cudaRoot, $tmpDir | Out-Null
+
+          $components = @(
+            "cuda_nvcc",
+            "cuda_nvvm",
+            "cuda_cudart",
+            "cuda_cccl",
+            "libcublas",
+            "libcurand",
+            "cuda_nvml_dev"
           )
-          $proc = Start-Process -FilePath $installer -ArgumentList $subPkgs -Wait -PassThru
-          if ($proc.ExitCode -ne 0) {
-            Write-Warning "Sub-package install exited with $($proc.ExitCode); retrying full silent toolkit install..."
-            $proc = Start-Process -FilePath $installer -ArgumentList "-s" -Wait -PassThru
-            if ($proc.ExitCode -ne 0) { throw "CUDA $ver installer failed with exit code $($proc.ExitCode)" }
+
+          foreach ($comp in $components) {
+            $relPath = $manifest.$comp.'windows-x86_64'.relative_path
+            if (-not $relPath) { throw "Component $comp (windows-x86_64) missing from manifest $resolved" }
+
+            $zipFile = Join-Path $tmpDir "$comp.zip"
+            $extDir  = Join-Path $tmpDir $comp
+            New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+
+            curl.exe -fsSL --retry 3 -o $zipFile "$baseUrl/$relPath"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $baseUrl/$relPath" }
+
+            tar.exe -xf $zipFile -C $extDir
+            $inner = Get-ChildItem -Path $extDir -Directory | Select-Object -First 1
+            Copy-Item -Path "$($inner.FullName)\*" -Destination $cudaRoot -Recurse -Force
           }
 
-      - name: Normalize CUDA 13.4 nvvm path and verify compiler
-        run: |
-          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
-          $nvvmBin  = Join-Path $cudaRoot "nvvm\bin"
-
-          if (-not (Test-Path "$nvvmBin\cicc.exe")) {
-            $ciccFound = Get-ChildItem -Path $cudaRoot -Recurse -Filter "cicc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($ciccFound) {
-              New-Item -ItemType Directory -Force -Path $nvvmBin | Out-Null
-              Copy-Item "$($ciccFound.DirectoryName)\*" -Destination $nvvmBin -Force
-            }
+          # Normalize nvvm/bin/cicc.exe if placed inside nvvm/bin/x64
+          $nvvmBin = Join-Path $cudaRoot "nvvm\bin"
+          if (-not (Test-Path "$nvvmBin\cicc.exe") -and (Test-Path "$nvvmBin\x64\cicc.exe")) {
+            Copy-Item "$nvvmBin\x64\*" -Destination $nvvmBin -Force
           }
 
           $nvcc = if (Test-Path "$cudaRoot\bin\x64\nvcc.exe") {
@@ -163,6 +174,8 @@ jobs:
           "CUDA_PATH=$cudaRoot" >> $env:GITHUB_ENV
           "CUDA_ROOT=$($cudaRoot -replace '\\', '/')" >> $env:GITHUB_ENV
           "NVCC_PATH=$($nvcc -replace '\\', '/')" >> $env:GITHUB_ENV
+          "$cudaRoot\bin\x64" >> $env:GITHUB_PATH
+          "$cudaRoot\bin" >> $env:GITHUB_PATH
           & $nvcc --version
 
       - name: Configure CMake
@@ -196,8 +209,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "build\bin\*" -Destination "dist\" -Recurse -Force
 
-          $cudaRoot    = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
-          $binDirs     = @("$cudaRoot\bin\x64", "$cudaRoot\bin")
+          $binDirs     = @("C:\cuda\bin\x64", "C:\cuda\bin")
           $dllPatterns = @("cudart64_13*.dll", "cublas64_13*.dll", "cublasLt64_13*.dll", "curand64_10*.dll")
 
           foreach ($dir in $binDirs) {
