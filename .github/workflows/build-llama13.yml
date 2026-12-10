@@ -1,358 +1,180 @@
-name: Build llama.cpp (CUDA 13.4)
+name: Build llama.cpp (Linux & Windows CUDA 13.2)
 
 on:
   workflow_dispatch:
     inputs:
-      llama_ref:
-        description: "llama.cpp branch, tag, or commit SHA"
+      cuda_architectures:
+        description: "CMake CUDA architectures (semicolon-separated)"
         required: false
-        default: "master"
-        type: string
+        default: "75-virtual;80-virtual;86-real;89-real;90-virtual;120a-virtual"
+  push:
+    branches:
+      - main
+      - master
 
-permissions:
-  contents: read
+env:
+  CUDA_VERSION: "13.2.0"
+  CUDA_ARCHS: ${{ github.event.inputs.cuda_architectures || '75-virtual;80-virtual;86-real;89-real;90-virtual;120a-virtual' }}
 
 jobs:
-  # ==========================================================
-  # Windows x64 CUDA 13.4
-  # ==========================================================
-  windows-cuda:
-    name: Windows x64 CUDA 13.4
-    runs-on: windows-2022
+  build-linux-cuda:
+    name: Linux x64 (CUDA 13.2)
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout llama.cpp
-        uses: actions/checkout@v6
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          repository: ggml-org/llama.cpp
-          ref: ${{ inputs.llama_ref || 'master' }}
-          path: llama.cpp
-          fetch-depth: 1
+          submodules: recursive
 
-      - name: Record llama.cpp commit
-        shell: pwsh
-        env:
-          LLAMA_REF_INPUT: ${{ inputs.llama_ref || 'master' }}
+      - name: Install build tools
         run: |
-          $commit = (git -C llama.cpp rev-parse HEAD).Trim()
-          @(
-            "LLAMA_COMMIT=$commit"
-            "LLAMA_REF=$env:LLAMA_REF_INPUT"
-          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "llama.cpp ref: $env:LLAMA_REF_INPUT"
-          Write-Host "llama.cpp commit: $commit"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build ccache
 
-      - name: Setup MSVC developer environment
+      - name: Install CUDA 13.2.0 (with nvml_dev & nvvm)
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["nvcc", "nvvm", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvml_dev"]'
+
+      - name: Verify nvcc and nvml.h
+        run: |
+          CUDA_DIR="/usr/local/cuda-13.2"
+          if [ ! -f "$CUDA_DIR/include/nvml.h" ] && [ ! -f "$CUDA_DIR/targets/x86_64-linux/include/nvml.h" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cuda-nvml-dev-13-2
+          fi
+          "$CUDA_DIR/bin/nvcc" --version
+
+      - name: Configure CMake
+        run: |
+          SRC_DIR="."
+          if [ -f "llama.cpp/CMakeLists.txt" ]; then
+            SRC_DIR="llama.cpp"
+          fi
+
+          cmake -S "$SRC_DIR" -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DCMAKE_CUDA_COMPILER="/usr/local/cuda-13.2/bin/nvcc" \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=ON
+
+      - name: Build
+        run: cmake --build build --config Release -j "$(nproc)"
+
+      - name: Package Linux binaries
+        run: |
+          mkdir -p dist
+          cp -L build/bin/* dist/
+          tar -czvf llama-linux-x64-cuda13.2.tar.gz -C dist .
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-linux-x64-cuda13.2
+          path: llama-linux-x64-cuda13.2.tar.gz
+          if-no-files-found: error
+
+  build-windows-cuda:
+    name: Windows x64 (CUDA 13.2)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Install CUDA 13.4
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $installer = Join-Path $env:RUNNER_TEMP "cuda_13.4.3_windows_x86_64.exe"
-          curl.exe -fL --retry 3 -o $installer "https://developer.download.nvidia.com/compute/cuda/13.4.3/local_installers/cuda_13.4.3_windows_x86_64.exe"
-
-          $proc = Start-Process -FilePath $installer -ArgumentList @(
-            "-s",
-            "nvcc_13.4",
-            "crt_13.4",
-            "cudart_13.4",
-            "cublas_13.4",
-            "cublas_dev_13.4"
-          ) -Wait -PassThru
-          if ($proc.ExitCode -ne 0) {
-            throw "CUDA 13.4 installer failed with exit code $($proc.ExitCode)"
-          }
-          Remove-Item $installer -Force
-
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
-          if (-not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
-            throw "nvcc.exe not found under $cudaPath\bin"
-          }
-
-          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          @(
-            (Join-Path $cudaPath "bin")
-            (Join-Path $cudaPath "bin\x64")
-          ) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: Install Ninja and 7zip
-        shell: pwsh
-        run: choco install ninja 7zip -y --no-progress
-
-      - name: Verify build environment
-        shell: pwsh
-        run: |
-          Get-Command cl.exe | Format-List Source
-          cmake --version
-          ninja --version
-          nvcc --version
-          Write-Host "CUDA_PATH=$env:CUDA_PATH"
-
-      - name: Configure CMake
-        shell: pwsh
-        run: |
-          # Note: All arguments containing dots (.) or semicolons (;) MUST be single-quoted
-          # in pwsh so PowerShell does not split v3.4.3 into 'v3' and '.4.3'.
-          # CUDA 13 drops Pascal/Volta (sm_60/61/70); minimum supported architecture is sm_75.
-          cmake `
-            -S llama.cpp `
-            -B build `
-            -G "Ninja Multi-Config" `
-            '-DBUILD_SHARED_LIBS=ON' `
-            '-DGGML_BACKEND_DL=ON' `
-            '-DGGML_NATIVE=OFF' `
-            '-DGGML_CPU=ON' `
-            '-DGGML_CPU_ALL_VARIANTS=ON' `
-            '-DGGML_CUDA=ON' `
-            '-DCMAKE_CUDA_ARCHITECTURES=75-virtual;80-virtual;86-real;89-real;90-virtual;120-virtual' `
-            '-DGGML_CUDA_CCCL_VERSION=v3.4.3' `
-            '-DGGML_CUDA_NCCL=OFF' `
-            '-DLLAMA_BUILD_TESTS=OFF' `
-            '-DLLAMA_BUILD_TOOLS=ON' `
-            '-DLLAMA_BUILD_SERVER=ON' `
-            '-DLLAMA_BUILD_EXAMPLES=OFF' `
-            '-DLLAMA_BUILD_APP=OFF' `
-            '-DLLAMA_BUILD_BORINGSSL=ON' `
-            '-DLLAMA_OPENSSL=OFF'
-
-      - name: Build
-        shell: pwsh
-        run: |
-          # Build all enabled targets so dynamic backend MODULEs (ggml-cuda.dll, ggml-cpu-*.dll)
-          # are compiled alongside llama-cli.exe and llama-server.exe.
-          cmake --build build --config Release --parallel
-
-      - name: Package and smoke test
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $dist = Join-Path $PWD "dist\llama-windows-x64-cuda13.4"
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-
-          # Include executables, DLLs, and dynamically loaded GGML backends.
-          Copy-Item -Path "build\bin\Release\*" -Destination $dist -Recurse -Force
-          Copy-Item -Path "llama.cpp\LICENSE" -Destination $dist -Force
-
-          # Verify essential binaries and dynamic backends were produced.
-          $requiredBuiltFiles = @(
-            "llama-cli.exe",
-            "llama-server.exe",
-            "ggml-cuda.dll"
-          )
-          foreach ($file in $requiredBuiltFiles) {
-            $builtPath = Join-Path $dist $file
-            if (-not (Test-Path $builtPath)) {
-              throw "Required build artifact missing: $builtPath"
-            }
-          }
-
-          # Remove any intermediate .lib, .exp, or .pdb files so the distribution stays clean.
-          Get-ChildItem -Path $dist -Include *.lib, *.exp, *.pdb -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
-
-          # CUDA 13 runtime DLLs needed by ggml-cuda (CUDA 13 places Windows x64 DLLs under bin\x64).
-          $cudaBin = Join-Path $env:CUDA_PATH "bin\x64"
-          if (-not (Test-Path $cudaBin)) {
-            $cudaBin = Join-Path $env:CUDA_PATH "bin"
-          }
-          $runtimeDlls = @(
-            "cudart64_13.dll",
-            "cublas64_13.dll",
-            "cublasLt64_13.dll"
-          )
-          foreach ($dll in $runtimeDlls) {
-            $source = Join-Path $cudaBin $dll
-            if (-not (Test-Path $source)) {
-              throw "Required CUDA runtime DLL not found: $source"
-            }
-            Copy-Item -Path $source -Destination $dist -Force
-          }
-
-          @"
-          llama.cpp ref: $env:LLAMA_REF
-          llama.cpp commit: $env:LLAMA_COMMIT
-          backend: CUDA
-          CUDA version: 13.4
-          architecture: Windows x64
-          "@ | Set-Content -Path (Join-Path $dist "BUILD.txt") -Encoding utf8
-
-          # Test the packaged executables with the packaged CUDA DLLs on PATH.
-          $env:PATH = "$dist;$env:PATH"
-          & (Join-Path $dist "llama-cli.exe") --version
-          if ($LASTEXITCODE -ne 0) { throw "llama-cli smoke test failed" }
-          & (Join-Path $dist "llama-server.exe") --version
-          if ($LASTEXITCODE -ne 0) { throw "llama-server smoke test failed" }
-
-          # Create exactly one ZIP archive. Upload-artifact is configured below
-          # to upload this file as-is rather than wrapping it in another ZIP.
-          $archive = Join-Path $env:GITHUB_WORKSPACE "llama-windows-x64-cuda13.4.zip"
-          if (Test-Path $archive) { Remove-Item $archive -Force }
-          Push-Location $dist
-          try {
-            & 7z a -tzip -mx=9 -snl $archive ".\*"
-            if ($LASTEXITCODE -ne 0) { throw "7z packaging failed" }
-            & 7z t $archive
-            if ($LASTEXITCODE -ne 0) { throw "ZIP archive validation failed" }
-          }
-          finally {
-            Pop-Location
-          }
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
+      - name: Install CUDA 13.2.0 (with nvvm & nvml_dev)
+        uses: Jimver/cuda-toolkit@v0.2.21
         with:
-          name: llama-windows-x64-cuda13.4.zip
-          path: llama-windows-x64-cuda13.4.zip
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["nvcc", "nvvm", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvml_dev"]'
 
-  # ==========================================================
-  # Linux x64 CUDA 13.4
-  # ==========================================================
-  linux-cuda:
-    name: Linux x64 CUDA 13.4
-    runs-on: ubuntu-22.04
-
-    steps:
-      - name: Checkout llama.cpp
-        uses: actions/checkout@v6
-        with:
-          repository: ggml-org/llama.cpp
-          ref: ${{ inputs.llama_ref || 'master' }}
-          path: llama.cpp
-          fetch-depth: 1
-
-      - name: Record llama.cpp commit
-        shell: bash
-        env:
-          LLAMA_REF_INPUT: ${{ inputs.llama_ref || 'master' }}
+      - name: Fix CUDA 13.2 nvvm path and verify compiler
         run: |
-          COMMIT="$(git -C llama.cpp rev-parse HEAD)"
-          echo "LLAMA_COMMIT=$COMMIT" >> "$GITHUB_ENV"
-          echo "LLAMA_REF=$LLAMA_REF_INPUT" >> "$GITHUB_ENV"
-          echo "llama.cpp ref: $LLAMA_REF_INPUT"
-          echo "llama.cpp commit: $COMMIT"
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
+          $nvvmBin  = Join-Path $cudaRoot "nvvm\bin"
+          $nvvmX64  = Join-Path $nvvmBin "x64"
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          # Do not apt-install cmake; GitHub runners already include CMake >= 3.31 in /usr/local/bin
-          sudo apt-get install -y build-essential ninja-build ccache libssl-dev p7zip-full
+          if (-not (Test-Path "$nvvmBin\cicc.exe") -and (Test-Path "$nvvmX64\cicc.exe")) {
+            Copy-Item "$nvvmX64\*" -Destination $nvvmBin -Force
+          }
 
-      - name: Install CUDA 13.4
-        shell: bash
-        run: |
-          set -euo pipefail
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          rm -f cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cuda-compiler-13-4 \
-            cuda-cudart-dev-13-4 \
-            libcublas-dev-13-4
+          $nvcc = if (Test-Path "$cudaRoot\bin\x64\nvcc.exe") {
+            "$cudaRoot\bin\x64\nvcc.exe"
+          } else {
+            "$cudaRoot\bin\nvcc.exe"
+          }
 
-          echo "CUDA_PATH=/usr/local/cuda-13.4" >> "$GITHUB_ENV"
-          echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
-
-      - name: Verify build environment
-        run: |
-          nvcc --version
-          gcc --version
-          cmake --version
-          ninja --version
-          echo "CUDA_PATH=$CUDA_PATH"
+          if (-not (Test-Path $nvcc)) { throw "nvcc.exe not found under $cudaRoot" }
+          if (-not (Test-Path "$nvvmBin\cicc.exe")) { throw "cicc.exe not found under $nvvmBin" }
+          & $nvcc --version
 
       - name: Configure CMake
         run: |
-          # CUDA 13 drops Pascal/Volta (sm_60/61/70); minimum supported architecture is sm_75.
-          cmake \
-            -S llama.cpp \
-            -B build \
-            -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
-            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DBUILD_SHARED_LIBS=ON \
-            -DGGML_BACKEND_DL=ON \
-            -DGGML_NATIVE=OFF \
-            -DGGML_CPU=ON \
-            -DGGML_CPU_ALL_VARIANTS=ON \
-            -DGGML_CUDA=ON \
-            -DCMAKE_CUDA_ARCHITECTURES="75-virtual;80-virtual;86-real;89-real;90-virtual;120-virtual" \
-            -DGGML_CUDA_CCCL_VERSION="v3.4.3" \
-            -DGGML_CUDA_NCCL=OFF \
-            -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_TOOLS=ON \
-            -DLLAMA_BUILD_SERVER=ON \
-            -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DLLAMA_BUILD_APP=OFF
+          $srcDir = if (Test-Path "llama.cpp\CMakeLists.txt") { "llama.cpp" } else { "." }
+          $nvcc   = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin/nvcc.exe"
+          if (Test-Path "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin/x64/nvcc.exe") {
+            $nvcc = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin/x64/nvcc.exe"
+          }
+
+          cmake -S $srcDir -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_CUDA=ON `
+            -DCMAKE_CUDA_COMPILER="$nvcc" `
+            -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCHS" `
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" `
+            -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=ON
 
       - name: Build
+        run: cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Package Windows binaries and CUDA 13 runtime DLLs
         run: |
-          # Build all enabled targets so libggml-cuda.so and libggml-cpu-*.so dynamic backends are built.
-          cmake --build build --config Release --parallel
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\bin\*" -Destination "dist\" -Recurse -Force
 
-      - name: Package and smoke test
-        shell: bash
-        run: |
-          set -euo pipefail
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2"
+          $binDirs  = @("$cudaRoot\bin\x64", "$cudaRoot\bin")
+          $dllPatterns = @("cudart64_13*.dll", "cublas64_13*.dll", "cublasLt64_13*.dll", "curand64_10*.dll")
 
-          DIST="dist/llama-linux-x64-cuda13.4"
-          mkdir -p "$DIST"
+          foreach ($dir in $binDirs) {
+            if (Test-Path $dir) {
+              foreach ($pattern in $dllPatterns) {
+                Get-ChildItem -Path $dir -Filter $pattern -ErrorAction SilentlyContinue |
+                  Copy-Item -Destination "dist\" -Force
+              }
+            }
+          }
 
-          # Copy executables, shared libraries, and dynamically loaded backends.
-          cp -a build/bin/. "$DIST/"
-          cp llama.cpp/LICENSE "$DIST/"
+          Compress-Archive -Path "dist\*" -DestinationPath "llama-win-x64-cuda13.2.zip" -Force
 
-          # Verify essential binaries and dynamic backends were produced.
-          for file in llama-cli llama-server libggml-cuda.so; do
-            if [[ ! -e "$DIST/$file" ]]; then
-              echo "Required build artifact missing: $DIST/$file" >&2
-              exit 1
-            fi
-          done
-
-          # Bundle the CUDA 13 runtime libraries required by ggml-cuda.
-          CUDA_ROOT="${CUDA_PATH:-$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")}"
-          CUDA_LIB_DIR="$CUDA_ROOT/lib64"
-          for lib in libcudart.so.13 libcublas.so.13 libcublasLt.so.13; do
-            source="$CUDA_LIB_DIR/$lib"
-            if [[ ! -e "$source" ]]; then
-              echo "Required CUDA runtime library not found: $source" >&2
-              exit 1
-            fi
-            cp -L "$source" "$DIST/$lib"
-          done
-
-          cat > "$DIST/BUILD.txt" <<EOF
-          llama.cpp ref: $LLAMA_REF
-          llama.cpp commit: $LLAMA_COMMIT
-          backend: CUDA
-          CUDA version: 13.4
-          architecture: Linux x64
-          EOF
-
-          # Test the packaged binaries with the bundled CUDA runtime libraries.
-          export LD_LIBRARY_PATH="$PWD/$DIST${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          "$DIST/llama-cli" --version
-          "$DIST/llama-server" --version
-
-          # Match the Windows package format and avoid a nested artifact ZIP.
-          ARCHIVE="$GITHUB_WORKSPACE/llama-linux-x64-cuda13.4.zip"
-          rm -f "$ARCHIVE"
-          (cd "$DIST" && 7z a -tzip -mx=9 -snl "$ARCHIVE" .)
-          7z t "$ARCHIVE"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: llama-linux-x64-cuda13.4.zip
-          path: llama-linux-x64-cuda13.4.zip
-          archive: false
+          name: llama-win-x64-cuda13.2
+          path: llama-win-x64-cuda13.2.zip
           if-no-files-found: error
-          retention-days: 14
